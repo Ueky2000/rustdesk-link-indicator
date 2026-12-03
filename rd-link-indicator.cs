@@ -1,0 +1,606 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Security;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+static class Program
+{
+    static Form form;
+    static Label lbl;
+    static string posFile;
+    static string cfgFile;
+    static string lastText;
+    static bool dragging;
+    static Point dragOffset;
+
+    static string curLog;
+    static long offset;
+    static long lastCreation;
+    static string stateText = "\u25CF \u672A\u8FDE\u63A5";
+    static string stateColor = "#6e7781";
+    static int opacityPercent = 100;
+    static bool wasRunning;
+    static string logStatus = "等待日志";
+    static readonly LogLines logLines = new LogLines();
+    static readonly byte[] logBuffer = new byte[64 * 1024];
+    static readonly List<Connection> history = new List<Connection>();
+    static Task<List<Connection>> archivedHistory;
+    static Form diagnostics;
+    static Label diagnosticStatus;
+    static Label diagnosticLatest;
+    static Label diagnosticHistoryTitle;
+    static DataGridView diagnosticHistory;
+    static Connection[] displayedHistory;
+
+    const int HistoryLimit = 10;
+    static readonly Regex connectionPattern = new Regex(
+        @"(?:(?<elapsed>[0-9]+(?:\.[0-9]+)?)\s*(?<unit>ms|s)\s+)?used to establish\s+(?:(?<kind>IPv6|IPv4|Direct|Relay|WebSocket)\s+connection\b)?",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    [STAThread]
+    static void Main()
+    {
+        bool created;
+        Mutex mutex = new Mutex(true, "RustDesk-LinkIndicator", out created);
+        if (!created) return;
+
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
+        string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+        posFile = Path.Combine(exeDir, "rd-link-indicator.pos");
+        cfgFile = Path.Combine(exeDir, "rd-link-indicator.cfg");
+        curLog = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            @"RustDesk\log\RustDesk_rCURRENT.log");
+        archivedHistory = Task.Factory.StartNew(() => ReadArchivedHistory(curLog));
+
+        try
+        {
+            if (File.Exists(cfgFile))
+            {
+                int v;
+                if (int.TryParse(File.ReadAllText(cfgFile).Trim(), out v) && v >= 10 && v <= 100)
+                    opacityPercent = v;
+            }
+        }
+        catch { }
+
+        form = new Form();
+        form.Text = "RustDesk 连接指示器";
+        form.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        form.FormBorderStyle = FormBorderStyle.None;
+        form.TopMost = true;
+        form.ShowInTaskbar = false;
+        form.StartPosition = FormStartPosition.Manual;
+        form.Size = new Size(160, 30);
+        form.Padding = new Padding(6, 1, 6, 1);
+        form.BackColor = ColorTranslator.FromHtml("#6e7781");
+        form.Opacity = opacityPercent / 100.0;
+
+        bool positioned = false;
+        try
+        {
+            if (File.Exists(posFile))
+            {
+                string[] lines = File.ReadAllLines(posFile);
+                if (lines.Length >= 2)
+                {
+                    form.Location = new Point(int.Parse(lines[0]), int.Parse(lines[1]));
+                    positioned = true;
+                }
+            }
+        }
+        catch { }
+        if (!positioned)
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            form.Location = new Point(wa.Right - 200, 20);
+        }
+
+        lbl = new Label();
+        lbl.Dock = DockStyle.Fill;
+        lbl.TextAlign = ContentAlignment.MiddleCenter;
+        lbl.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Regular);
+        lbl.ForeColor = Color.White;
+        lbl.Text = stateText;
+        lbl.Cursor = Cursors.SizeAll;
+        form.Controls.Add(lbl);
+
+        lbl.MouseDown += delegate(object s, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                dragging = true;
+                dragOffset = e.Location;
+            }
+        };
+        lbl.MouseMove += delegate(object s, MouseEventArgs e)
+        {
+            if (dragging)
+            {
+                form.Left += e.X - dragOffset.X;
+                form.Top += e.Y - dragOffset.Y;
+            }
+        };
+        lbl.MouseUp += delegate { dragging = false; };
+
+        ContextMenuStrip menu = new ContextMenuStrip();
+        menu.Font = new Font("Microsoft YaHei UI", 9f);
+        ToolStripMenuItem diagnosticsItem = new ToolStripMenuItem("连接诊断和历史");
+        diagnosticsItem.Click += delegate { ShowDiagnostics(); };
+        menu.Items.Add(diagnosticsItem);
+        menu.Items.Add(new ToolStripSeparator());
+
+        ToolStripMenuItem autoItem = new ToolStripMenuItem("\u5F00\u673A\u81EA\u542F\u52A8");
+        autoItem.Checked = File.Exists(StartupLnk());
+        autoItem.Click += delegate
+        {
+            bool want = !autoItem.Checked;
+            try { SetAutostart(want); autoItem.Checked = want; }
+            catch { }
+        };
+
+        ToolStripMenuItem opItem = new ToolStripMenuItem("\u900F\u660E\u5EA6");
+        int[] pcts = new int[] { 100, 90, 80, 70, 60, 50 };
+        List<ToolStripMenuItem> opItems = new List<ToolStripMenuItem>();
+        foreach (int p in pcts)
+        {
+            int pp = p;
+            ToolStripMenuItem it = new ToolStripMenuItem(pp + "%");
+            it.Checked = (pp == opacityPercent);
+            it.Click += delegate
+            {
+                opacityPercent = pp;
+                form.Opacity = pp / 100.0;
+                foreach (ToolStripMenuItem o in opItems) o.Checked = (o == it);
+                try { File.WriteAllText(cfgFile, pp.ToString()); }
+                catch { }
+            };
+            opItems.Add(it);
+            opItem.DropDownItems.Add(it);
+        }
+
+        menu.Items.Add(autoItem);
+        menu.Items.Add(opItem);
+        menu.Items.Add(new ToolStripSeparator());
+        ToolStripMenuItem quit = new ToolStripMenuItem("\u9000\u51FA");
+        quit.Click += delegate { form.Close(); };
+        menu.Items.Add(quit);
+        lbl.ContextMenuStrip = menu;
+
+        form.FormClosing += delegate
+        {
+            try { File.WriteAllText(posFile, form.Left + "\r\n" + form.Top); }
+            catch { }
+        };
+
+        PollLog();
+        UpdateUi();
+
+        System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        timer.Interval = 1000;
+        timer.Tick += delegate { PollLog(); LoadArchivedHistory(); UpdateUi(); };
+        timer.Start();
+
+        Application.Run(form);
+        GC.KeepAlive(mutex);
+    }
+
+    static string StartupLnk()
+    {
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+            "RustDesk\u76F4\u8FDE\u6307\u793A\u5668.lnk");
+    }
+
+    static void SetAutostart(bool enable)
+    {
+        string lnk = StartupLnk();
+        if (!enable)
+        {
+            if (File.Exists(lnk)) File.Delete(lnk);
+            return;
+        }
+        Type t = Type.GetTypeFromProgID("WScript.Shell");
+        object shell = Activator.CreateInstance(t);
+        object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+        Type sct = sc.GetType();
+        sct.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { Application.ExecutablePath });
+        sct.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { Path.GetDirectoryName(Application.ExecutablePath) });
+        sct.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, new object[0]);
+    }
+
+    static void ShowDiagnostics()
+    {
+        Color ink = Color.FromArgb(31, 41, 55);
+        Color muted = Color.FromArgb(71, 85, 105);
+        using (Font uiFont = new Font("Microsoft YaHei UI", 10f))
+        using (Font heading = new Font(uiFont, FontStyle.Bold))
+        using (Form window = new Form())
+        {
+            window.Text = "RustDesk 连接诊断";
+            window.Icon = form.Icon;
+            window.Font = uiFont;
+            window.ForeColor = ink;
+            window.BackColor = Color.FromArgb(246, 248, 252);
+            window.ClientSize = new Size(650, 540);
+            window.MinimumSize = new Size(490, 410);
+            window.StartPosition = FormStartPosition.CenterScreen;
+            window.ShowInTaskbar = false;
+            window.MinimizeBox = false;
+
+            TableLayoutPanel layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Padding = new Padding(18)
+            };
+            for (int row = 0; row < 5; row++)
+                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            window.Controls.Add(layout);
+
+            diagnosticStatus = new Label { AutoSize = true, Font = heading, Margin = new Padding(0, 0, 0, 5) };
+            diagnosticLatest = new Label { AutoSize = true, ForeColor = muted, Margin = new Padding(0, 0, 0, 12) };
+            layout.Controls.Add(diagnosticStatus, 0, 0);
+            layout.Controls.Add(diagnosticLatest, 0, 1);
+            Label pathTitle = new Label { Text = "日志路径", AutoSize = true, Margin = new Padding(0, 0, 0, 4) };
+            layout.Controls.Add(pathTitle, 0, 2);
+            TextBox path = new TextBox
+            {
+                Text = curLog, AccessibleName = pathTitle.Text, ReadOnly = true,
+                Dock = DockStyle.Top, BackColor = Color.White, Margin = new Padding(0, 0, 0, 16)
+            };
+            layout.Controls.Add(path, 0, 3);
+            diagnosticHistoryTitle = new Label { AutoSize = true, Font = heading, Margin = new Padding(0, 0, 0, 5) };
+            layout.Controls.Add(diagnosticHistoryTitle, 0, 4);
+
+            diagnosticHistory = new DataGridView
+            {
+                AccessibleName = "最近连接记录",
+                Dock = DockStyle.Fill, Margin = Padding.Empty,
+                ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false, MultiSelect = false, RowHeadersVisible = false,
+                BackgroundColor = Color.White, GridColor = Color.FromArgb(223, 229, 238),
+                BorderStyle = BorderStyle.FixedSingle, SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                EnableHeadersVisualStyles = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
+            };
+            diagnosticHistory.DefaultCellStyle.Padding = new Padding(5, 1, 5, 1);
+            diagnosticHistory.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(246, 248, 252);
+            diagnosticHistory.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(233, 239, 248);
+            diagnosticHistory.ColumnHeadersDefaultCellStyle.ForeColor = ink;
+            diagnosticHistory.ColumnHeadersDefaultCellStyle.Font = heading;
+            diagnosticHistory.Columns.Add("time", "建立时间");
+            diagnosticHistory.Columns.Add("kind", "连接类型");
+            diagnosticHistory.Columns.Add("duration", "建立耗时");
+            diagnosticHistory.Columns["time"].FillWeight = 125;
+            diagnosticHistory.Columns["duration"].FillWeight = 65;
+            foreach (DataGridViewColumn column in diagnosticHistory.Columns)
+                column.SortMode = DataGridViewColumnSortMode.NotSortable;
+            layout.Controls.Add(diagnosticHistory, 0, 5);
+
+            Button close = new Button
+            {
+                Text = "关闭", AutoSize = true, Anchor = AnchorStyles.Right,
+                DialogResult = DialogResult.OK, Margin = new Padding(0, 12, 0, 0)
+            };
+            layout.Controls.Add(close, 0, 6);
+            window.AcceptButton = close;
+            window.CancelButton = close;
+            displayedHistory = null;
+            diagnostics = window;
+            try
+            {
+                RefreshDiagnostics();
+                close.Select();
+                window.ShowDialog(form);
+            }
+            finally
+            {
+                diagnostics = null;
+                diagnosticStatus = diagnosticLatest = diagnosticHistoryTitle = null;
+                diagnosticHistory = null;
+                displayedHistory = null;
+            }
+        }
+    }
+
+    static void RefreshDiagnostics()
+    {
+        diagnosticStatus.Text = stateText + "　·　" + logStatus;
+        diagnosticStatus.ForeColor = ColorTranslator.FromHtml(stateColor);
+        string historyTitle = "最近 " + HistoryLimit + " 次连接";
+        if (archivedHistory != null)
+            historyTitle += "（正在读取历史日志）";
+        else if (history.Count == 0)
+            historyTitle += "（日志中暂无记录）";
+        diagnosticHistoryTitle.Text = historyTitle;
+        if (displayedHistory != null && history.SequenceEqual(displayedHistory))
+            return;
+
+        displayedHistory = history.ToArray();
+        Connection latest = history.LastOrDefault();
+        diagnosticLatest.Text = latest == null ? "最近一次连接　—"
+            : "最近一次　" + latest.Kind + "　·　" + latest.DisplayDuration() + "　·　" + latest.DisplayTime();
+        diagnosticHistory.Rows.Clear();
+        for (int index = history.Count - 1; index >= 0; index--)
+        {
+            Connection entry = history[index];
+            int row = diagnosticHistory.Rows.Add(entry.DisplayTime(), entry.Kind, entry.DisplayDuration());
+            diagnosticHistory.Rows[row].Cells["kind"].Style.ForeColor = ColorTranslator.FromHtml(entry.Color);
+        }
+        diagnosticHistory.ClearSelection();
+    }
+
+    static void UpdateUi()
+    {
+        if (stateText != lastText)
+        {
+            lastText = stateText;
+            lbl.Text = stateText;
+            form.BackColor = ColorTranslator.FromHtml(stateColor);
+        }
+        if (diagnostics != null)
+            RefreshDiagnostics();
+    }
+
+    static void PollLog()
+    {
+        Process[] processes = Process.GetProcessesByName("RustDesk");
+        bool running = processes.Length > 0;
+        foreach (Process process in processes)
+            process.Dispose();
+
+        if (running != wasRunning)
+        {
+            SetState("● 未连接", "#6e7781");
+            wasRunning = running;
+        }
+
+        try
+        {
+            ReadCurrentLog();
+        }
+        finally
+        {
+            if (!running)
+                SetState("● RustDesk 未运行", "#8250df");
+        }
+    }
+
+    static void ReadCurrentLog()
+    {
+        try
+        {
+            FileInfo fi = new FileInfo(curLog);
+            using (FileStream fs = new FileStream(curLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long creation = fi.CreationTimeUtc.Ticks;
+                long length = fs.Length;
+                if (creation != lastCreation || length < offset)
+                    ResetLog(creation);
+
+                fs.Seek(offset, SeekOrigin.Begin);
+                long remaining = Math.Min(length - offset, 512 * 1024);
+                while (remaining > 0)
+                {
+                    int count = fs.Read(logBuffer, 0, (int)Math.Min(remaining, logBuffer.Length));
+                    if (count == 0)
+                        break;
+                    logLines.Append(logBuffer, count, ScanLine);
+                    offset += count;
+                    remaining -= count;
+                }
+                logStatus = offset < length ? "正在追赶日志" : "日志读取正常";
+            }
+        }
+        catch (FileNotFoundException) { ResetLog(0); logStatus = "日志文件尚未创建"; }
+        catch (DirectoryNotFoundException) { ResetLog(0); logStatus = "日志目录尚未创建"; }
+        catch (UnauthorizedAccessException) { logStatus = "没有权限读取日志"; }
+        catch (SecurityException) { logStatus = "没有权限读取日志"; }
+        catch (IOException) { logStatus = "暂时无法读取日志"; }
+    }
+
+    static void ResetLog(long creation)
+    {
+        lastCreation = creation;
+        offset = 0;
+        logLines.Reset();
+        SetState("● 未连接", "#6e7781");
+    }
+
+    static void ScanLine(string line)
+    {
+        Connection entry = ParseConnection(line);
+        if (entry != null)
+        {
+            AddConnection(history, entry);
+            SetState("● " + entry.Kind, entry.Color);
+        }
+        else if (line.IndexOf("Video decoder loop exits", StringComparison.Ordinal) >= 0 ||
+                 line.IndexOf("Audio decoder loop exits", StringComparison.Ordinal) >= 0)
+        {
+            SetState("● 未连接", "#6e7781");
+        }
+    }
+
+    static Connection ParseConnection(string line)
+    {
+        Match match = connectionPattern.Match(line);
+        if (!match.Success)
+            return null;
+
+        Connection entry = new Connection();
+        switch (match.Groups["kind"].Value.ToLowerInvariant())
+        {
+            case "ipv6": entry.Kind = "直连 IPv6"; entry.Color = "#1a7f37"; break;
+            case "ipv4": entry.Kind = "直连 IPv4"; entry.Color = "#1a7f37"; break;
+            case "direct": entry.Kind = "直连"; entry.Color = "#1a7f37"; break;
+            case "relay": entry.Kind = "中继"; entry.Color = "#b4232c"; break;
+            case "websocket": entry.Kind = "中继 WebSocket"; entry.Color = "#b4232c"; break;
+            default: entry.Kind = "连接类型未知"; entry.Color = "#805513"; break;
+        }
+
+        double duration;
+        if (double.TryParse(match.Groups["elapsed"].Value, NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out duration))
+        {
+            entry.ElapsedMs = match.Groups["unit"].Value.Equals("s", StringComparison.OrdinalIgnoreCase)
+                ? duration * 1000 : duration;
+        }
+
+        int bracket = line.IndexOf(']');
+        DateTimeOffset timestamp;
+        if (line.StartsWith("[", StringComparison.Ordinal) && bracket > 1 &&
+            DateTimeOffset.TryParse(line.Substring(1, bracket - 1), CultureInfo.InvariantCulture,
+                DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeLocal, out timestamp))
+        {
+            entry.Time = timestamp;
+        }
+        return entry;
+    }
+
+    static List<Connection> ReadArchivedHistory(string currentPath)
+    {
+        List<Connection> result = new List<Connection>();
+        try
+        {
+            DirectoryInfo directory = new DirectoryInfo(Path.GetDirectoryName(currentPath));
+            foreach (FileInfo file in directory.EnumerateFiles("RustDesk_r*.log")
+                .Where(file => !file.FullName.Equals(currentPath, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(file => file.LastWriteTimeUtc))
+            {
+                List<Connection> fileEntries = new List<Connection>();
+                try
+                {
+                    using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
+                        {
+                            Connection entry = ParseConnection(line);
+                            if (entry != null)
+                                AddConnection(fileEntries, entry);
+                        }
+                    }
+                }
+                catch (IOException) { continue; }
+                catch (UnauthorizedAccessException) { continue; }
+                catch (SecurityException) { continue; }
+
+                foreach (Connection entry in result)
+                    AddConnection(fileEntries, entry);
+                result = fileEntries;
+                if (result.Count >= HistoryLimit)
+                    break;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (SecurityException) { }
+        return result;
+    }
+
+    static void LoadArchivedHistory()
+    {
+        if (archivedHistory == null || !archivedHistory.IsCompleted)
+            return;
+
+        List<Connection> merged = archivedHistory.Result;
+        foreach (Connection entry in history)
+            AddConnection(merged, entry);
+        history.Clear();
+        history.AddRange(merged);
+        archivedHistory = null;
+    }
+
+    static void AddConnection(List<Connection> entries, Connection entry)
+    {
+        if (entry.Time.HasValue && entries.Any(previous => previous.Time == entry.Time &&
+            previous.Kind == entry.Kind && previous.ElapsedMs == entry.ElapsedMs))
+            return;
+
+        entries.Add(entry);
+        if (entries.Count > HistoryLimit)
+            entries.RemoveAt(0);
+    }
+
+    static void SetState(string text, string color)
+    {
+        stateText = text;
+        stateColor = color;
+    }
+
+    sealed class Connection
+    {
+        public DateTimeOffset? Time;
+        public double? ElapsedMs;
+        public string Kind;
+        public string Color;
+
+        public string DisplayTime()
+        {
+            return Time.HasValue ? Time.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") : "时间未知";
+        }
+
+        public string DisplayDuration()
+        {
+            if (!ElapsedMs.HasValue)
+                return "—";
+            return ElapsedMs.Value >= 1000
+                ? (ElapsedMs.Value / 1000).ToString("0.###", CultureInfo.InvariantCulture) + " s"
+                : ElapsedMs.Value.ToString("0.##", CultureInfo.InvariantCulture) + " ms";
+        }
+    }
+
+    sealed class LogLines
+    {
+        const int MaxLineBytes = 64 * 1024;
+        readonly MemoryStream partialLine = new MemoryStream();
+        bool oversized;
+
+        public void Append(byte[] bytes, int count, Action<string> onLine)
+        {
+            int start = 0;
+            while (start < count)
+            {
+                int newline = Array.IndexOf(bytes, (byte)'\n', start, count - start);
+                int length = (newline < 0 ? count : newline) - start;
+                if (!oversized && partialLine.Length + length <= MaxLineBytes)
+                    partialLine.Write(bytes, start, length);
+                else
+                    oversized = true;
+
+                if (newline < 0)
+                    break;
+                if (!oversized)
+                {
+                    string line = Encoding.UTF8.GetString(partialLine.GetBuffer(), 0, (int)partialLine.Length);
+                    onLine(line.TrimStart('\uFEFF').TrimEnd('\r'));
+                }
+                Reset();
+                start = newline + 1;
+            }
+        }
+
+        public void Reset()
+        {
+            partialLine.SetLength(0);
+            oversized = false;
+        }
+    }
+}
