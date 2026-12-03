@@ -1,0 +1,45 @@
+diff --git a/src/relay_server.rs b/src/relay_server.rs
+--- a/src/relay_server.rs
++++ b/src/relay_server.rs
+@@ -444,4 +444,27 @@
+                         }
+-                        if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
+-                        {
++                        let started = std::time::Instant::now();
++                        let mut forwarded_bytes = 0u64;
++                        let result = relay(
++                            addr,
++                            &mut stream,
++                            peer,
++                            limiter,
++                            id.clone(),
++                            &mut forwarded_bytes,
++                        )
++                        .await;
++                        let duration = started.elapsed();
++                        let avg_bps = if duration.is_zero() {
++                            0.0
++                        } else {
++                            forwarded_bytes as f64 * 8.0 / duration.as_secs_f64()
++                        };
++                        log::info!(
++                            "relay_traffic session={:?} forwarded_bytes={} duration_ms={} avg_bps={:.0}",
++                            rf.uuid,
++                            forwarded_bytes,
++                            duration.as_millis(),
++                            avg_bps,
++                        );
++                        if let Err(err) = result {
+                             log::info!("Relay of {} closed: {}", addr, err);
+@@ -469,2 +492,3 @@
+     id: String,
++    forwarded_bytes: &mut u64,
+ ) -> ResultType<()> {
+@@ -501,2 +525,3 @@
+                         stream.send_raw(bytes.into()).await?;
++                        *forwarded_bytes += (nb / 8) as u64;
+                     }
+@@ -520,2 +545,3 @@
+                         peer.send_raw(bytes.into()).await?;
++                        *forwarded_bytes += (nb / 8) as u64;
+                     }

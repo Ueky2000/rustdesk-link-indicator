@@ -140,6 +140,13 @@ static class Program
         ToolStripMenuItem diagnosticsItem = new ToolStripMenuItem("连接诊断和历史");
         diagnosticsItem.Click += delegate { ShowDiagnostics(); };
         menu.Items.Add(diagnosticsItem);
+        ToolStripMenuItem relayTrafficItem = new ToolStripMenuItem("中继流量");
+        relayTrafficItem.Click += delegate
+        {
+            using (RelayTrafficWindow traffic = new RelayTrafficWindow(form.Icon))
+                traffic.ShowDialog(form);
+        };
+        menu.Items.Add(relayTrafficItem);
         menu.Items.Add(new ToolStripSeparator());
 
         ToolStripMenuItem autoItem = new ToolStripMenuItem("\u5F00\u673A\u81EA\u542F\u52A8");
@@ -602,5 +609,222 @@ static class Program
             partialLine.SetLength(0);
             oversized = false;
         }
+    }
+}
+
+sealed class RelayTrafficWindow : Form
+{
+    readonly Label status;
+    readonly DataGridView table;
+    readonly Button refresh;
+    readonly System.Windows.Forms.Timer refreshTimer;
+    bool fetching;
+
+    public RelayTrafficWindow(Icon icon)
+    {
+        Text = "RustDesk 中继流量";
+        Icon = icon;
+        Font = new Font("Microsoft YaHei UI", 10f);
+        ForeColor = Color.FromArgb(31, 41, 55);
+        BackColor = Color.FromArgb(246, 248, 252);
+        ClientSize = new Size(650, 480);
+        MinimumSize = new Size(510, 400);
+        StartPosition = FormStartPosition.CenterScreen;
+        ShowInTaskbar = false;
+        MinimizeBox = false;
+
+        TableLayoutPanel layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(18)
+        };
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        Controls.Add(layout);
+        status = new Label
+        {
+            Text = "正在读取服务器统计…", AutoSize = true,
+            ForeColor = Color.FromArgb(71, 85, 105), Margin = new Padding(0, 0, 0, 12)
+        };
+        layout.Controls.Add(status, 0, 0);
+
+        table = new DataGridView
+        {
+            AccessibleName = "已结束的中继会话",
+            Dock = DockStyle.Fill, Margin = Padding.Empty, ReadOnly = true,
+            AllowUserToAddRows = false, AllowUserToDeleteRows = false,
+            AllowUserToResizeRows = false, RowHeadersVisible = false, MultiSelect = false,
+            BackgroundColor = Color.White, BorderStyle = BorderStyle.FixedSingle,
+            GridColor = Color.FromArgb(223, 229, 238), EnableHeadersVisualStyles = false,
+            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+            AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells,
+            ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect
+        };
+        table.DefaultCellStyle.Padding = new Padding(5, 1, 5, 1);
+        table.AlternatingRowsDefaultCellStyle.BackColor = BackColor;
+        table.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(233, 239, 248);
+        table.Columns.Add("ended", "结束时间");
+        table.Columns.Add("volume", "中继转发量");
+        table.Columns.Add("duration", "会话时长");
+        table.Columns.Add("rate", "平均速率");
+        table.Columns["ended"].FillWeight = 150;
+        foreach (DataGridViewColumn column in table.Columns)
+            column.SortMode = DataGridViewColumnSortMode.NotSortable;
+        layout.Controls.Add(table, 0, 1);
+
+        FlowLayoutPanel actions = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.RightToLeft, AutoSize = true,
+            Dock = DockStyle.Fill, Margin = new Padding(0, 10, 0, 0)
+        };
+        Button close = new Button { Text = "关闭", AutoSize = true, DialogResult = DialogResult.Cancel };
+        refresh = new Button { Text = "刷新", AutoSize = true };
+        refresh.Click += RefreshTraffic;
+        actions.Controls.Add(close);
+        actions.Controls.Add(refresh);
+        layout.Controls.Add(actions, 0, 2);
+        CancelButton = close;
+
+        refreshTimer = new System.Windows.Forms.Timer { Interval = 30000 };
+        refreshTimer.Tick += RefreshTraffic;
+        Shown += delegate { RefreshTraffic(this, EventArgs.Empty); refreshTimer.Start(); };
+        FormClosed += delegate { refreshTimer.Dispose(); };
+    }
+
+    async void RefreshTraffic(object sender, EventArgs args)
+    {
+        if (fetching)
+            return;
+        fetching = true;
+        refresh.Enabled = false;
+        try
+        {
+            List<RelayTrafficRecord> records = await Task.Run(() => RelayTrafficFeed.Read());
+            if (IsDisposed || Disposing)
+                return;
+            table.Rows.Clear();
+            foreach (RelayTrafficRecord record in records)
+            {
+                string duration = record.DurationMs >= 60000
+                    ? (record.DurationMs / 60000.0).ToString("0.##") + " 分钟"
+                    : (record.DurationMs / 1000.0).ToString("0.###") + " 秒";
+                table.Rows.Add(record.Ended.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                    FormatUnit(record.Bytes, 1024, "B", "KiB", "MiB", "GiB", "TiB"),
+                    duration, FormatUnit(record.AverageBps, 1000, "bit/s", "kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"));
+            }
+            table.ClearSelection();
+            status.Text = records.Count == 0
+                ? "已连接 · 近 7 天暂无已结束的中继会话"
+                : "近 7 天中继会话 · " + records.Count + " 条 · 更新于 " + DateTime.Now.ToString("HH:mm:ss");
+        }
+        catch (Exception error)
+        {
+            if (!IsDisposed && !Disposing)
+                status.Text = error.GetBaseException().Message + (table.Rows.Count > 0 ? " · 保留上次结果" : "");
+        }
+        finally
+        {
+            fetching = false;
+            if (!IsDisposed && !Disposing)
+                refresh.Enabled = true;
+        }
+    }
+
+    static string FormatUnit(ulong value, int divisor, params string[] units)
+    {
+        double amount = value;
+        int unit = 0;
+        while (amount >= divisor && unit < units.Length - 1)
+        {
+            amount /= divisor;
+            unit++;
+        }
+        return amount.ToString("0.##") + " " + units[unit];
+    }
+}
+
+sealed class RelayTrafficRecord
+{
+    public DateTimeOffset Ended;
+    public ulong Bytes;
+    public ulong DurationMs;
+    public ulong AverageBps;
+}
+
+static class RelayTrafficFeed
+{
+    public static List<RelayTrafficRecord> Read()
+    {
+        string settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "RustDeskLinkIndicator");
+        string source = Path.Combine(settings, "relay-source.txt");
+        string identity = Path.Combine(settings, "relay-feed-ed25519");
+        if (!File.Exists(source) || !File.Exists(identity))
+            throw new InvalidOperationException("尚未配置中继统计的只读 SSH 连接");
+        string host = File.ReadAllText(source).Trim();
+        if (!Regex.IsMatch(host, @"\A[A-Za-z0-9][A-Za-z0-9.-]{0,252}\z"))
+            throw new InvalidOperationException("中继统计服务器地址无效");
+        string ssh = Path.Combine(Environment.SystemDirectory, @"OpenSSH\ssh.exe");
+        if (!File.Exists(ssh))
+            throw new InvalidOperationException("找不到 Windows OpenSSH 客户端");
+
+        ProcessStartInfo start = new ProcessStartInfo(ssh)
+        {
+            Arguments = "-F none -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+                + " -o ConnectTimeout=8 -l rd-relay-stats -i \"" + identity + "\" " + host,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using (Process process = Process.Start(start))
+        {
+            Task<string> output = process.StandardOutput.ReadToEndAsync();
+            Task<string> errors = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(15000))
+            {
+                try { process.Kill(); }
+                catch (InvalidOperationException) { }
+                throw new IOException("读取中继统计超时");
+            }
+            Task.WaitAll(output, errors);
+            if (process.ExitCode != 0)
+                throw new IOException("无法通过只读 SSH 读取中继统计");
+            return Parse(output.Result);
+        }
+    }
+
+    internal static List<RelayTrafficRecord> Parse(string text)
+    {
+        List<RelayTrafficRecord> records = new List<RelayTrafficRecord>();
+        using (StringReader reader = new StringReader(text))
+        {
+            if (reader.ReadLine() != "rd-relay-traffic-v1")
+                throw new FormatException("服务器返回的中继统计格式不受支持");
+
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                string[] fields = line.Split('\t');
+                RelayTrafficRecord record = new RelayTrafficRecord();
+                if (records.Count >= 30 || fields.Length != 4 ||
+                    !TryParseTimestamp(fields[0], out record.Ended) ||
+                    !ulong.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out record.Bytes) ||
+                    !ulong.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out record.DurationMs) ||
+                    !ulong.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out record.AverageBps))
+                    throw new FormatException("服务器返回的中继统计记录无效");
+                records.Add(record);
+            }
+        }
+        return records.OrderByDescending(record => record.Ended).ToList();
+    }
+
+    static bool TryParseTimestamp(string timestamp, out DateTimeOffset ended)
+    {
+        // Docker emits up to 9 fractional digits; DateTimeOffset stores 7.
+        string normalized = Regex.Replace(timestamp, @"(\.\d{7})\d+(?=Z$)", "$1");
+        return DateTimeOffset.TryParseExact(normalized, "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
+            CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out ended);
     }
 }
