@@ -13,6 +13,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
+[assembly: AssemblyTitle("RustDesk \u8FDE\u63A5\u6307\u793A\u5668")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
+
 static class Program
 {
     static Form form;
@@ -24,14 +28,13 @@ static class Program
     static Point dragOffset;
 
     static string curLog;
-    static long offset;
-    static long lastCreation;
+    static LogTail userTail;
+    static LogTail svcTail;
     static string stateText = "\u25CF \u672A\u8FDE\u63A5";
     static string stateColor = "#6e7781";
     static int opacityPercent = 100;
     static bool wasRunning;
     static string logStatus = "等待日志";
-    static readonly LogLines logLines = new LogLines();
     static readonly byte[] logBuffer = new byte[64 * 1024];
     static readonly List<Connection> history = new List<Connection>();
     static Task<List<Connection>> archivedHistory;
@@ -42,10 +45,32 @@ static class Program
     static DataGridView diagnosticHistory;
     static Connection[] displayedHistory;
 
+    static string outKind;
+    static string outColor;
+    static bool outActive;
+    static string inKind;
+    static string inColor;
+
     const int HistoryLimit = 10;
     static readonly Regex connectionPattern = new Regex(
         @"(?:(?<elapsed>[0-9]+(?:\.[0-9]+)?)\s*(?<unit>ms|s)\s+)?used to establish\s+(?:(?<kind>IPv6|IPv4|Direct|Relay|WebSocket)\s+connection\b)?",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    static readonly Regex incomingUdpPattern = new Regex(
+        @"UDP punch confirmed by [0-9]+ bytes of peer data in (?<elapsed>[0-9]+(?:\.[0-9]+)?)(?<unit>ns|\u00B5s|ms|s)",
+        RegexOptions.CultureInvariant);
+    static readonly Regex incomingTcpPattern = new Regex(
+        @"Punched tcp hole to (?<addr>[^,]+), connected on the punch itself",
+        RegexOptions.CultureInvariant);
+    static readonly Regex incomingRelayPattern = new Regex(
+        @"create_relay requested from (?<addr>[^,]+), relay_server: ",
+        RegexOptions.CultureInvariant);
+    static readonly Regex incomingOpenPattern = new Regex(
+        @"#(?<id>[0-9]+) Connection opened from (?<addr>\S+?)\.?\s*$",
+        RegexOptions.CultureInvariant);
+    static readonly Regex incomingClosedPattern = new Regex(
+        @"#(?<id>[0-9]+) (?:Connection closed:|connection loop exited)",
+        RegexOptions.CultureInvariant);
 
     [STAThread]
     static void Main()
@@ -63,7 +88,11 @@ static class Program
         curLog = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             @"RustDesk\log\RustDesk_rCURRENT.log");
-        archivedHistory = Task.Factory.StartNew(() => ReadArchivedHistory(curLog));
+        userTail = new LogTail(curLog);
+        svcTail = new LogTail(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            @"ServiceProfiles\LocalService\AppData\Roaming\RustDesk\log\server\RustDesk_rCURRENT.log"));
+        archivedHistory = Task.Factory.StartNew(() => ReadArchivedHistory());
 
         try
         {
@@ -291,9 +320,12 @@ static class Program
             diagnosticHistory.ColumnHeadersDefaultCellStyle.ForeColor = ink;
             diagnosticHistory.ColumnHeadersDefaultCellStyle.Font = heading;
             diagnosticHistory.Columns.Add("time", "建立时间");
+            diagnosticHistory.Columns.Add("dir", "方向");
             diagnosticHistory.Columns.Add("kind", "连接类型");
             diagnosticHistory.Columns.Add("duration", "建立耗时");
             diagnosticHistory.Columns["time"].FillWeight = 125;
+            diagnosticHistory.Columns["dir"].FillWeight = 50;
+            diagnosticHistory.Columns["kind"].FillWeight = 85;
             diagnosticHistory.Columns["duration"].FillWeight = 65;
             foreach (DataGridViewColumn column in diagnosticHistory.Columns)
                 column.SortMode = DataGridViewColumnSortMode.NotSortable;
@@ -341,12 +373,12 @@ static class Program
         displayedHistory = history.ToArray();
         Connection latest = history.LastOrDefault();
         diagnosticLatest.Text = latest == null ? "最近一次连接　—"
-            : "最近一次　" + latest.Kind + "　·　" + latest.DisplayDuration() + "　·　" + latest.DisplayTime();
+            : "最近一次　" + latest.Direction + " " + latest.Kind + "　·　" + latest.DisplayDuration() + "　·　" + latest.DisplayTime();
         diagnosticHistory.Rows.Clear();
         for (int index = history.Count - 1; index >= 0; index--)
         {
             Connection entry = history[index];
-            int row = diagnosticHistory.Rows.Add(entry.DisplayTime(), entry.Kind, entry.DisplayDuration());
+            int row = diagnosticHistory.Rows.Add(entry.DisplayTime(), entry.Direction, entry.Kind, entry.DisplayDuration());
             diagnosticHistory.Rows[row].Cells["kind"].Style.ForeColor = ColorTranslator.FromHtml(entry.Color);
         }
         diagnosticHistory.ClearSelection();
@@ -359,9 +391,22 @@ static class Program
             lastText = stateText;
             lbl.Text = stateText;
             form.BackColor = ColorTranslator.FromHtml(stateColor);
+            FitWidth();
         }
         if (diagnostics != null)
             RefreshDiagnostics();
+    }
+
+    static void FitWidth()
+    {
+        int width = TextRenderer.MeasureText(lbl.Text, lbl.Font).Width + form.Padding.Horizontal + 14;
+        if (width < 120)
+            width = 120;
+        Rectangle working = Screen.FromControl(form).WorkingArea;
+        if (width > working.Width)
+            width = working.Width;
+        if (form.Width != width)
+            form.Width = width;
     }
 
     static void PollLog()
@@ -373,75 +418,233 @@ static class Program
 
         if (running != wasRunning)
         {
-            SetState("● 未连接", "#6e7781");
+            outActive = false;
+            inKind = null;
+            ResetTailState(userTail);
+            ResetTailState(svcTail);
             wasRunning = running;
         }
 
-        try
-        {
-            ReadCurrentLog();
-        }
-        finally
-        {
-            if (!running)
-                SetState("● RustDesk 未运行", "#8250df");
-        }
+        ReadTail(userTail);
+        ReadTail(svcTail);
+        ComputeState();
+
+        if (!running)
+            SetState("● RustDesk 未运行", "#8250df");
     }
 
-    static void ReadCurrentLog()
+    static void ResetTailState(LogTail tail)
     {
+        tail.State.Reset();
+        tail.Ids.Clear();
+    }
+
+    static void ComputeState()
+    {
+        bool incoming = userTail.Ids.Count > 0 || svcTail.Ids.Count > 0;
+        if (incoming && inKind != null)
+            SetState("● 被控·" + inKind, inColor);
+        else if (outActive && outKind != null)
+            SetState("● " + outKind, outColor);
+        else
+            SetState("● 未连接", "#6e7781");
+    }
+
+    static void ReadTail(LogTail tail)
+    {
+        bool main = ReferenceEquals(tail, userTail);
         try
         {
-            FileInfo fi = new FileInfo(curLog);
-            using (FileStream fs = new FileStream(curLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            FileInfo fi = new FileInfo(tail.Path);
+            using (FileStream fs = new FileStream(tail.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 long creation = fi.CreationTimeUtc.Ticks;
                 long length = fs.Length;
-                if (creation != lastCreation || length < offset)
-                    ResetLog(creation);
+                if (creation != tail.LastCreation || length < tail.Offset)
+                {
+                    tail.LastCreation = creation;
+                    tail.Offset = 0;
+                    tail.Lines.Reset();
+                    ResetTailState(tail);
+                }
 
-                fs.Seek(offset, SeekOrigin.Begin);
-                long remaining = Math.Min(length - offset, 512 * 1024);
+                fs.Seek(tail.Offset, SeekOrigin.Begin);
+                long remaining = Math.Min(length - tail.Offset, 512 * 1024);
                 while (remaining > 0)
                 {
                     int count = fs.Read(logBuffer, 0, (int)Math.Min(remaining, logBuffer.Length));
                     if (count == 0)
                         break;
-                    logLines.Append(logBuffer, count, ScanLine);
-                    offset += count;
+                    if (main)
+                        tail.Lines.Append(logBuffer, count, ScanUserLine);
+                    else
+                        tail.Lines.Append(logBuffer, count, delegate(string line) { ScanIncomingTail(tail, line); });
+                    tail.Offset += count;
                     remaining -= count;
                 }
-                logStatus = offset < length ? "正在追赶日志" : "日志读取正常";
+                if (main)
+                    logStatus = tail.Offset < length ? "正在追赶日志" : "日志读取正常";
             }
         }
-        catch (FileNotFoundException) { ResetLog(0); logStatus = "日志文件尚未创建"; }
-        catch (DirectoryNotFoundException) { ResetLog(0); logStatus = "日志目录尚未创建"; }
-        catch (UnauthorizedAccessException) { logStatus = "没有权限读取日志"; }
-        catch (SecurityException) { logStatus = "没有权限读取日志"; }
-        catch (IOException) { logStatus = "暂时无法读取日志"; }
+        catch (FileNotFoundException)
+        {
+            if (!main) return;
+            tail.LastCreation = 0;
+            tail.Offset = 0;
+            tail.Lines.Reset();
+            ResetTailState(tail);
+            logStatus = "日志文件尚未创建";
+        }
+        catch (DirectoryNotFoundException)
+        {
+            if (!main) return;
+            tail.LastCreation = 0;
+            tail.Offset = 0;
+            tail.Lines.Reset();
+            ResetTailState(tail);
+            logStatus = "日志目录尚未创建";
+        }
+        catch (UnauthorizedAccessException) { if (main) logStatus = "没有权限读取日志"; }
+        catch (SecurityException) { if (main) logStatus = "没有权限读取日志"; }
+        catch (IOException) { if (main) logStatus = "暂时无法读取日志"; }
     }
 
-    static void ResetLog(long creation)
-    {
-        lastCreation = creation;
-        offset = 0;
-        logLines.Reset();
-        SetState("● 未连接", "#6e7781");
-    }
-
-    static void ScanLine(string line)
+    static void ScanUserLine(string line)
     {
         Connection entry = ParseConnection(line);
         if (entry != null)
         {
             AddConnection(history, entry);
-            SetState("● " + entry.Kind, entry.Color);
+            outActive = true;
+            outKind = entry.Kind;
+            outColor = entry.Color;
+            return;
         }
-        else if (line.IndexOf("Video decoder loop exits", StringComparison.Ordinal) >= 0 ||
-                 line.IndexOf("Audio decoder loop exits", StringComparison.Ordinal) >= 0)
+        if (line.IndexOf("Video decoder loop exits", StringComparison.Ordinal) >= 0 ||
+            line.IndexOf("Audio decoder loop exits", StringComparison.Ordinal) >= 0)
         {
-            SetState("● 未连接", "#6e7781");
+            outActive = false;
+            return;
         }
+        ScanIncomingTail(userTail, line);
+    }
+
+    static void ScanIncomingTail(LogTail tail, string line)
+    {
+        bool closed = false;
+        string closedId = null;
+        Connection incoming = ParseIncoming(line, tail.State, ref closed, ref closedId);
+        if (incoming != null)
+        {
+            AddConnection(history, incoming);
+            if (incoming.ConnId != null)
+                tail.Ids.Add(incoming.ConnId);
+            inKind = incoming.Kind;
+            inColor = incoming.Color;
+            return;
+        }
+        if (closed && closedId != null)
+            tail.Ids.Remove(closedId);
+    }
+
+    static Connection ParseIncoming(string line, IncomingScanState state, ref bool closed, ref string closedId)
+    {
+        Match match = incomingUdpPattern.Match(line);
+        if (match.Success)
+        {
+            state.Kind = "直连";
+            state.Color = "#1a7f37";
+            state.Addr = null;
+            state.ElapsedMs = ParseElapsed(match);
+            state.When = DateTime.UtcNow;
+            return null;
+        }
+        match = incomingTcpPattern.Match(line);
+        if (match.Success)
+        {
+            state.Kind = "直连";
+            state.Color = "#1a7f37";
+            state.Addr = match.Groups["addr"].Value.Trim();
+            state.ElapsedMs = null;
+            state.When = DateTime.UtcNow;
+            return null;
+        }
+        match = incomingRelayPattern.Match(line);
+        if (match.Success)
+        {
+            state.Kind = "中继";
+            state.Color = "#b4232c";
+            state.Addr = match.Groups["addr"].Value.Trim();
+            state.ElapsedMs = null;
+            state.When = DateTime.UtcNow;
+            return null;
+        }
+        match = incomingOpenPattern.Match(line);
+        if (match.Success)
+        {
+            string addr = match.Groups["addr"].Value;
+            string kind;
+            string color;
+            double? elapsed = null;
+            bool pendingFresh = state.Kind != null &&
+                (DateTime.UtcNow - state.When).TotalSeconds <= 120 &&
+                (state.Addr == null || string.Equals(state.Addr, addr, StringComparison.OrdinalIgnoreCase));
+            if (pendingFresh)
+            {
+                kind = state.Kind;
+                color = state.Color;
+                elapsed = state.ElapsedMs;
+            }
+            else
+            {
+                kind = "连接类型未知";
+                color = "#805513";
+            }
+            if (pendingFresh && kind == "直连")
+                kind = addr.StartsWith("[", StringComparison.Ordinal) || addr.IndexOf(':') != addr.LastIndexOf(':')
+                    ? "直连 IPv6" : "直连 IPv4";
+            state.Reset();
+
+            Connection entry = new Connection();
+            entry.Direction = "被控";
+            entry.Kind = kind;
+            entry.Color = color;
+            entry.ElapsedMs = elapsed;
+            entry.ConnId = match.Groups["id"].Value;
+            entry.Time = ExtractTime(line);
+            return entry;
+        }
+        match = incomingClosedPattern.Match(line);
+        if (match.Success)
+        {
+            closed = true;
+            closedId = match.Groups["id"].Value;
+        }
+        return null;
+    }
+
+    static double? ParseElapsed(Match match)
+    {
+        double value;
+        if (!double.TryParse(match.Groups["elapsed"].Value, NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out value))
+            return null;
+        string unit = match.Groups["unit"].Value;
+        if (unit == "s") return value * 1000;
+        if (unit == "ms") return value;
+        if (unit == "\u00B5s") return value / 1000;
+        return value / 1000000;
+    }
+
+    static DateTimeOffset? ExtractTime(string line)
+    {
+        int bracket = line.IndexOf(']');
+        DateTimeOffset timestamp;
+        if (line.StartsWith("[", StringComparison.Ordinal) && bracket > 1 &&
+            DateTimeOffset.TryParse(line.Substring(1, bracket - 1), CultureInfo.InvariantCulture,
+                DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeLocal, out timestamp))
+            return timestamp;
+        return null;
     }
 
     static Connection ParseConnection(string line)
@@ -480,46 +683,67 @@ static class Program
         return entry;
     }
 
-    static List<Connection> ReadArchivedHistory(string currentPath)
+    static List<Connection> ReadArchivedHistory()
     {
         List<Connection> result = new List<Connection>();
-        try
+        List<FileInfo> files = new List<FileInfo>();
+        CollectArchiveFiles(Path.GetDirectoryName(curLog), files, curLog);
+        CollectArchiveFiles(Path.GetDirectoryName(svcTail.Path), files, svcTail.Path);
+        files.Sort(delegate(FileInfo a, FileInfo b) { return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc); });
+
+        foreach (FileInfo file in files)
         {
-            DirectoryInfo directory = new DirectoryInfo(Path.GetDirectoryName(currentPath));
-            foreach (FileInfo file in directory.EnumerateFiles("RustDesk_r*.log")
-                .Where(file => !file.FullName.Equals(currentPath, StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(file => file.LastWriteTimeUtc))
+            List<Connection> fileEntries = new List<Connection>();
+            try
             {
-                List<Connection> fileEntries = new List<Connection>();
-                try
+                IncomingScanState fileState = new IncomingScanState();
+                using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
                 {
-                    using (FileStream stream = file.Open(FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
                     {
-                        string line;
-                        while ((line = reader.ReadLine()) != null)
+                        Connection entry = ParseConnection(line);
+                        if (entry != null)
                         {
-                            Connection entry = ParseConnection(line);
-                            if (entry != null)
-                                AddConnection(fileEntries, entry);
+                            AddConnection(fileEntries, entry);
+                            continue;
                         }
+                        bool closed = false;
+                        string closedId = null;
+                        Connection incoming = ParseIncoming(line, fileState, ref closed, ref closedId);
+                        if (incoming != null)
+                            AddConnection(fileEntries, incoming);
                     }
                 }
-                catch (IOException) { continue; }
-                catch (UnauthorizedAccessException) { continue; }
-                catch (SecurityException) { continue; }
+            }
+            catch (IOException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+            catch (SecurityException) { continue; }
 
-                foreach (Connection entry in result)
-                    AddConnection(fileEntries, entry);
-                result = fileEntries;
-                if (result.Count >= HistoryLimit)
-                    break;
+            foreach (Connection entry in result)
+                AddConnection(fileEntries, entry);
+            result = fileEntries;
+            if (result.Count >= HistoryLimit)
+                break;
+        }
+        return result;
+    }
+
+    static void CollectArchiveFiles(string dir, List<FileInfo> files, string exclude)
+    {
+        try
+        {
+            DirectoryInfo directory = new DirectoryInfo(dir);
+            foreach (FileInfo file in directory.EnumerateFiles("RustDesk_r*.log"))
+            {
+                if (!file.FullName.Equals(exclude, StringComparison.OrdinalIgnoreCase))
+                    files.Add(file);
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
         catch (SecurityException) { }
-        return result;
     }
 
     static void LoadArchivedHistory()
@@ -538,7 +762,8 @@ static class Program
     static void AddConnection(List<Connection> entries, Connection entry)
     {
         if (entry.Time.HasValue && entries.Any(previous => previous.Time == entry.Time &&
-            previous.Kind == entry.Kind && previous.ElapsedMs == entry.ElapsedMs))
+            previous.Kind == entry.Kind && previous.ElapsedMs == entry.ElapsedMs &&
+            previous.Direction == entry.Direction))
             return;
 
         entries.Add(entry);
@@ -558,6 +783,8 @@ static class Program
         public double? ElapsedMs;
         public string Kind;
         public string Color;
+        public string Direction = "主控";
+        public string ConnId;
 
         public string DisplayTime()
         {
@@ -571,6 +798,39 @@ static class Program
             return ElapsedMs.Value >= 1000
                 ? (ElapsedMs.Value / 1000).ToString("0.###", CultureInfo.InvariantCulture) + " s"
                 : ElapsedMs.Value.ToString("0.##", CultureInfo.InvariantCulture) + " ms";
+        }
+    }
+
+    sealed class IncomingScanState
+    {
+        public string Kind;
+        public string Color;
+        public string Addr;
+        public double? ElapsedMs;
+        public DateTime When;
+
+        public void Reset()
+        {
+            Kind = null;
+            Color = null;
+            Addr = null;
+            ElapsedMs = null;
+            When = DateTime.MinValue;
+        }
+    }
+
+    sealed class LogTail
+    {
+        public readonly string Path;
+        public long Offset;
+        public long LastCreation;
+        public readonly LogLines Lines = new LogLines();
+        public readonly IncomingScanState State = new IncomingScanState();
+        public readonly HashSet<string> Ids = new HashSet<string>();
+
+        public LogTail(string path)
+        {
+            Path = path;
         }
     }
 

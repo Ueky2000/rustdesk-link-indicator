@@ -1,8 +1,15 @@
 # RustDesk 连接指示器
 
-Windows 桌面悬浮条，每秒读取本机 RustDesk 日志，显示直连（IPv4 或 IPv6）、中继或未连接状态。
+Windows 桌面悬浮条，每秒读取本机 RustDesk 日志，显示直连（IPv4 或 IPv6）、中继或未连接状态。既适用于本机主动发起连接（主控），也适用于本机被其他设备连接（被控），被控时状态栏显示 `● 被控·直连 IPv6`、`● 被控·中继` 等。
 
-从 [Releases](https://github.com/Ueky2000/rustdesk-link-indicator/releases/latest) 下载 `rd-link-indicator.exe`。运行后右键悬浮条，选择 **连接诊断和历史**，可查看日志路径、读取状态，以及最近 10 条连接的类型、建立时间和耗时。历史从本机当前和归档日志恢复。
+被控检测同时监听用户进程日志和 RustDesk 服务进程日志（服务模式会在 `C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\log\server` 写入会话记录）。使用服务模式时，需为该日志目录授予当前用户只读权限，指示器才能看到被控会话：
+
+```powershell
+icacls "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk" /grant "<用户名>:(RX)"
+icacls "C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\log" /grant "<用户名>:(OI)(CI)R" /T
+```
+
+从 [Releases](https://github.com/Ueky2000/rustdesk-link-indicator/releases/latest) 下载 `rd-link-indicator.exe`。运行后右键悬浮条，选择 **连接诊断和历史**，可查看日志路径、读取状态，以及最近 10 条连接的方向（主控/被控）、类型、建立时间和耗时。历史从本机当前和归档日志恢复。
 
 ## 中继流量
 
